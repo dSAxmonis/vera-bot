@@ -36,11 +36,13 @@ import asyncio
 
 GEMINI_THINKING_HEADROOM = 1024
 
-def _gemini_thinking_level() -> str:
+GEMINI_MODELS = list(dict.fromkeys([LLM_MODEL] + [m.strip() for m in os.getenv("GEMINI_FALLBACK_MODELS", "gemini-3.1-flash-lite").split(",") if m.strip()]))
+
+def _gemini_thinking_level(model: str) -> str:
     level = os.getenv("GEMINI_THINKING_LEVEL")
     if level:
         return level
-    model = LLM_MODEL.lower()
+    model = model.lower()
     return "low" if ("3.8-flash" in model or "gemini-4" in model) else "minimal"
 
 async def call_llm(prompt: str, system_prompt: str, temperature: float = 0.0, max_tokens: int = 300) -> str:
@@ -53,6 +55,7 @@ async def call_llm(prompt: str, system_prompt: str, temperature: float = 0.0, ma
         return '{"action": "send", "body": "Dummy response due to missing API key", "cta": "open_ended", "rationale": "fallback"}'
         
     gemini_thinking = True
+    gemini_model_idx = 0
     async with httpx.AsyncClient(timeout=25.0) as client:
         for attempt in range(4):
             try:
@@ -78,10 +81,10 @@ async def call_llm(prompt: str, system_prompt: str, temperature: float = 0.0, ma
                     
                 elif LLM_PROVIDER == "gemini":
                     headers = {"Content-Type": "application/json", "x-goog-api-key": LLM_API_KEY}
-                    url = f"https://generativelanguage.googleapis.com/v1beta/models/{LLM_MODEL}:generateContent"
+                    url = f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODELS[gemini_model_idx]}:generateContent"
                     generation_config = {"temperature": temperature, "maxOutputTokens": max_tokens + GEMINI_THINKING_HEADROOM, "responseMimeType": "application/json"}
                     if gemini_thinking:
-                        generation_config["thinkingConfig"] = {"thinkingLevel": _gemini_thinking_level()}
+                        generation_config["thinkingConfig"] = {"thinkingLevel": _gemini_thinking_level(GEMINI_MODELS[gemini_model_idx])}
                     payload = {
                         "systemInstruction": {"parts": [{"text": system_prompt}]},
                         "contents": [{"parts": [{"text": prompt}]}],
@@ -125,6 +128,10 @@ async def call_llm(prompt: str, system_prompt: str, temperature: float = 0.0, ma
                 else:
                     raise ValueError(f"Unsupported LLM provider: {LLM_PROVIDER}")
             except httpx.HTTPStatusError as e:
+                if LLM_PROVIDER == "gemini" and e.response.status_code in (429, 503) and gemini_model_idx + 1 < len(GEMINI_MODELS):
+                    gemini_model_idx += 1
+                    print(f"Gemini {e.response.status_code}; switching to {GEMINI_MODELS[gemini_model_idx]}")
+                    continue
                 if e.response.status_code == 429 and attempt < 3:
                     retry_header = e.response.headers.get("retry-after")
                     reset_tokens = e.response.headers.get("x-ratelimit-reset-tokens")
@@ -280,8 +287,8 @@ CRITICAL RULES TO ACHIEVE A PERFECT 50/50 RUBRIC SCORE:
      * Decimal Percentages: Decimal fractions like delta_pct: -0.50 mean -50% (NOT 0.5%) and uplift: 0.30 means +30% (NOT 0.3%). Always multiply decimal ratios by 100 to state the true percentage (e.g. -50% drop in calls, +30% visibility uplift, 38% caries reduction).
      * Exact rupee figures (e.g. ₹299, ₹1,999, ₹4,999).
      * Review quotes and frequencies: If customer reviews or quotes are present (e.g. 'took 50 mins for a 15 min ride', 4 occurrences in 30d), ALWAYS quote the exact customer phrase in quotation marks and state the count.
-     * Technical thresholds & dates: State exact metrics (e.g. 1.0 mSv vs 1.5 mSv limit, E-speed vs D-speed film, 15 Dec 2026 deadline).
-   - Source citations: Always name the publication or circular (e.g. "Dental Council of India circular 2026-11-04", "JIDA Oct 2026, p.14", "IDA Delhi chapter").
+     * Technical thresholds & dates: State the exact metrics, limits and deadlines given in the context.
+   - Source citations: When the context contains a research, compliance or digest item, name its source exactly as given there. Never cite a journal, circular or study that is not in this message's context.
    - ZERO ARCHITECTURE LEAKS: NEVER use internal engineering words like 'trigger', 'payload', 'context', or internal IDs like 'd_2026W17...' or 'trg_...'. Translate them into natural human concepts ('review analysis', 'regulatory update', 'wedding package timeline').
    - Never use vague words when an exact number or metric exists in the context.
 
@@ -328,6 +335,7 @@ def _validate_body(body_text: str, category_payload: dict) -> str:
     body_text = re.sub(r'https?://\S+', '', body_text)
     body_text = re.sub(r'www\.\S+', '', body_text)
     body_text = re.sub(r'\b(?:[\w-]+\.)+(?:com|in|org|net|co|io)\b(?:/\S*)?', 'the magicpin app', body_text)
+    body_text = re.sub(r'\b([a-z]+(?:_[a-z]+)+)\b', lambda m: m.group(1).replace('_', ' '), body_text)
     # Check category taboos
     if category_payload:
         voice = category_payload.get("voice", {})
@@ -376,6 +384,13 @@ def compact_merchant_context(merchant: dict, trg: dict) -> dict:
     return res
 
 MAX_TICK_COMPOSE = 3
+CITATION_NAMES = r"\b(JIDA|DCI|Dental Council of India|IDA Delhi|ICMR|FSSAI|CDSCO|Lancet|JAMA)\b"
+
+def _unsupported_claims(body: str, context_text: str) -> list:
+    ctx = context_text.replace(",", "")
+    issues = {f"₹{a}" for a in re.findall(r"₹\s?([\d,]+)", body or "") if a.replace(",", "") not in ctx}
+    issues |= {c for c in re.findall(CITATION_NAMES, body or "") if c not in context_text}
+    return sorted(issues)
 TICK_BUDGET_SECONDS = 24
 
 def _language_rule(merchant: dict, customer: Optional[dict] = None) -> str:
@@ -427,13 +442,19 @@ CUSTOMER: {json.dumps(customer) if customer else 'N/A (Merchant-Facing)'}
 
 {audience_rule}
 {lang_rule}
-Use only facts present in the context above; never add prices, comparisons or claims that are not there.
+Use only facts present in the context above; never add prices, sources, studies, comparisons or claims that are not there.
 End with one short CTA in your own words; never use the stock line "Reply YES to approve and get this sent right away".
 Compose the ultimate message based on the rules. Ensure it is flawless.
 """
         try:
             response_text = await call_llm(prompt, TICK_SYSTEM_PROMPT, temperature=0.0, max_tokens=700)
             result = json.loads(response_text)
+            unsupported = _unsupported_claims(result.get("body", ""), prompt)
+            if unsupported:
+                print(f"Tick draft used details not in context {unsupported}; regenerating")
+                response_text = await call_llm(prompt + f"\nYour draft used details that are not in the context: {unsupported}. Rewrite it using only prices, sources and facts that appear above.",
+                                               TICK_SYSTEM_PROMPT, temperature=0.0, max_tokens=700)
+                result = json.loads(response_text)
             
             # Send_as logic
             send_as = result.get("send_as", "vera")
@@ -629,6 +650,14 @@ HINGLISH_WORDS = {"haan", "han", "ji", "hai", "hain", "kar", "karo", "karna", "k
                   "theek", "thik", "mujhe", "aap", "aapka", "hum", "bhai", "chahiye", "kab", "kitna", "matlab", "sahi",
                   "bolo", "batao", "dekho", "abhi", "kal", "bhejo", "karein", "karte", "hoon", "ho"}
 
+def _is_busy(n_msg: str) -> bool:
+    if re.search(r"\b(yes|go ahead|do it|let'?s|haan|kar do|proceed|tell me now)\b", n_msg) or len(n_msg.split()) > 10:
+        return False
+    return bool(re.search(r"\b(busy|not now|abhi nahi|baad mein|later)\b", n_msg))
+
+def _is_thanks(n_msg: str) -> bool:
+    return bool(re.fullmatch(r"((ok|okay|great|thik hai|theek hai)[ ,.!]*)?(thanks|thank you|thx|dhanyavaad|dhanyawad|shukriya)( so much| a lot| ji)?[ .!🙏]*", n_msg))
+
 def _reply_language_rule(message: str) -> str:
     words = set(re.findall(r"[a-z]+", (message or "").lower()))
     if len(words & HINGLISH_WORDS) >= 2 or re.search(r"[\u0900-\u097F]", message or ""):
@@ -662,6 +691,13 @@ async def reply(body: ReplyBody):
             return {"action": "end", "rationale": "Deterministic trap: Repeated auto-reply streak."}
         return {"action": "wait", "wait_seconds": 14400, "rationale": "Deterministic trap: First auto-reply."}
         
+    if _is_busy(n_msg):
+        conv_history.append({"role": body.from_role, "content": body.message})
+        return {"action": "wait", "wait_seconds": 1800, "rationale": "Merchant is busy and asked for later; backing off 30 minutes."}
+    if _is_thanks(n_msg) and any(t.get("role") == "bot" for t in conv_history):
+        conv_history.append({"role": body.from_role, "content": body.message})
+        return {"action": "end", "rationale": "Merchant acknowledged with thanks after the next step was set; closing without adding noise."}
+
     # Route ALL intent transitions and conversational replies through LLM (Fix 2)
     conv_history.append({"role": body.from_role, "content": body.message})
     
