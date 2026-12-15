@@ -34,6 +34,15 @@ llm_health = {
 
 import asyncio
 
+GEMINI_THINKING_HEADROOM = 1024
+
+def _gemini_thinking_level() -> str:
+    level = os.getenv("GEMINI_THINKING_LEVEL")
+    if level:
+        return level
+    model = LLM_MODEL.lower()
+    return "low" if ("3.8-flash" in model or "gemini-4" in model) else "minimal"
+
 async def call_llm(prompt: str, system_prompt: str, temperature: float = 0.0, max_tokens: int = 300) -> str:
     """Make async HTTP call to LLM provider."""
     if not LLM_API_KEY:
@@ -43,6 +52,7 @@ async def call_llm(prompt: str, system_prompt: str, temperature: float = 0.0, ma
         print("WARNING: NO LLM_API_KEY SET! Returning dummy response.")
         return '{"action": "send", "body": "Dummy response due to missing API key", "cta": "open_ended", "rationale": "fallback"}'
         
+    gemini_thinking = True
     async with httpx.AsyncClient(timeout=25.0) as client:
         for attempt in range(4):
             try:
@@ -67,16 +77,27 @@ async def call_llm(prompt: str, system_prompt: str, temperature: float = 0.0, ma
                     return content
                     
                 elif LLM_PROVIDER == "gemini":
-                    headers = {"Content-Type": "application/json"}
-                    url = f"https://generativelanguage.googleapis.com/v1beta/models/{LLM_MODEL}:generateContent?key={LLM_API_KEY}"
+                    headers = {"Content-Type": "application/json", "x-goog-api-key": LLM_API_KEY}
+                    url = f"https://generativelanguage.googleapis.com/v1beta/models/{LLM_MODEL}:generateContent"
+                    generation_config = {"temperature": temperature, "maxOutputTokens": max_tokens + GEMINI_THINKING_HEADROOM, "responseMimeType": "application/json"}
+                    if gemini_thinking:
+                        generation_config["thinkingConfig"] = {"thinkingLevel": _gemini_thinking_level()}
                     payload = {
                         "systemInstruction": {"parts": [{"text": system_prompt}]},
                         "contents": [{"parts": [{"text": prompt}]}],
-                        "generationConfig": {"temperature": temperature, "maxOutputTokens": max_tokens, "responseMimeType": "application/json"}
+                        "generationConfig": generation_config
                     }
                     resp = await client.post(url, headers=headers, json=payload)
                     resp.raise_for_status()
-                    content = resp.json()["candidates"][0]["content"]["parts"][0]["text"]
+                    candidate = (resp.json().get("candidates") or [{}])[0]
+                    parts = (candidate.get("content") or {}).get("parts") or []
+                    content = "".join(part.get("text", "") for part in parts if not part.get("thought"))
+                    if not content.strip() or candidate.get("finishReason") == "MAX_TOKENS":
+                        if attempt < 2:
+                            print(f"Gemini reply incomplete (finishReason={candidate.get('finishReason')}). Retrying with more room...")
+                            max_tokens = min(max_tokens * 2, 4000)
+                            continue
+                        raise ValueError(f"Gemini returned no usable text (finishReason={candidate.get('finishReason')})")
                     llm_health["last_success_ts"] = datetime.utcnow().isoformat() + "Z"
                     llm_health["last_error"] = None
                     llm_health["consecutive_failures"] = 0
@@ -144,6 +165,7 @@ async def call_llm(prompt: str, system_prompt: str, temperature: float = 0.0, ma
                     print(f"LLM {e.response.status_code}: {e.response.text[:300]}. Retrying...")
                     if e.response.status_code == 400:
                         max_tokens = min(max_tokens * 2, 2000)
+                        gemini_thinking = False
                     await asyncio.sleep(0.5)
                 else:
                     print(f"LLM error {e.response.status_code}: {e.response.text[:300]}")
