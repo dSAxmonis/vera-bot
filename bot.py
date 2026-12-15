@@ -411,6 +411,12 @@ async def tick(body: TickBody):
         cat_compact = compact_category_context(category, trg)
         merch_compact = compact_merchant_context(merchant, trg)
         lang_rule = _language_rule(merchant, customer)
+        if customer and trg.get("scope") == "customer":
+            audience_rule = ("AUDIENCE: This message goes directly to the customer from the merchant's own WhatsApp. Write as the "
+                             "business speaking to the customer. Never mention drafts, campaigns, Vera, or approving or sending "
+                             "anything; end with one simple question the customer can answer, such as confirming a slot or a refill.")
+        else:
+            audience_rule = "AUDIENCE: This message goes to the merchant (the business owner) from Vera."
 
         prompt = f"""
 === CONTEXT ===
@@ -419,6 +425,7 @@ MERCHANT: {json.dumps(merch_compact)}
 CATEGORY: {json.dumps(cat_compact)}
 CUSTOMER: {json.dumps(customer) if customer else 'N/A (Merchant-Facing)'}
 
+{audience_rule}
 {lang_rule}
 Use only facts present in the context above; never add prices, comparisons or claims that are not there.
 End with one short CTA in your own words; never use the stock line "Reply YES to approve and get this sent right away".
