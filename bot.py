@@ -5,6 +5,7 @@ import httpx
 import re
 from datetime import datetime
 from fastapi import FastAPI
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 from typing import Any, Optional, Dict
 from dotenv import load_dotenv
@@ -139,7 +140,13 @@ async def call_llm(prompt: str, system_prompt: str, temperature: float = 0.0, ma
                     delay = min(delay, 8.0)
                     print(f"Rate limited (429): {e.response.text[:100]}. Retrying in {delay:.1f}s...")
                     await asyncio.sleep(delay)
+                elif (e.response.status_code == 400 or e.response.status_code >= 500) and attempt < 2:
+                    print(f"LLM {e.response.status_code}: {e.response.text[:300]}. Retrying...")
+                    if e.response.status_code == 400:
+                        max_tokens = min(max_tokens * 2, 2000)
+                    await asyncio.sleep(0.5)
                 else:
+                    print(f"LLM error {e.response.status_code}: {e.response.text[:300]}")
                     llm_health["last_error_ts"] = datetime.utcnow().isoformat() + "Z"
                     llm_health["last_error"] = str(e)
                     llm_health["consecutive_failures"] += 1
@@ -215,11 +222,11 @@ class CtxBody(BaseModel):
 @app.post("/v1/context")
 async def push_context(body: CtxBody):
     if body.scope not in VALID_SCOPES:
-        return {"accepted": False, "reason": "invalid_scope", "details": f"scope must be one of {VALID_SCOPES}"}
+        return JSONResponse(status_code=400, content={"accepted": False, "reason": "invalid_scope", "details": f"scope must be one of {sorted(VALID_SCOPES)}"})
     key = (body.scope, body.context_id)
     cur = contexts.get(key)
     if cur and cur["version"] > body.version:
-        return {"accepted": False, "reason": "stale_version", "current_version": cur["version"]}
+        return JSONResponse(status_code=409, content={"accepted": False, "reason": "stale_version", "current_version": cur["version"]})
     if cur and cur["version"] == body.version:
         return {"accepted": True, "ack_id": f"ack_{body.context_id}_v{body.version}", "stored_at": datetime.utcnow().isoformat() + "Z"}
         
@@ -276,7 +283,7 @@ CRITICAL RULES TO ACHIEVE A PERFECT 50/50 RUBRIC SCORE:
 
 5. ENGAGEMENT COMPULSION (10/10):
    - Externalize effort completely: "I have prepared the draft campaign for you..." or "I have pre-selected the eligible dates...".
-   - Create high urgency / loss-aversion paired with zero friction: End with exactly ONE irresistible binary Call-To-Action (e.g., "Reply YES to approve and get this sent right away", "Reply 1 to confirm your slot").
+   - Create high urgency / loss-aversion paired with zero friction: End with exactly ONE irresistible binary Call-To-Action (e.g., "Reply 1 to confirm your slot").
 
 6. NO URLS ALLOWED (-3 PENALTY): Never include http://, https://, or www links.
 7. NO PREAMBLES: Start directly with the greeting and opening line.
@@ -298,6 +305,7 @@ def _validate_body(body_text: str, category_payload: dict) -> str:
     # Strip any URLs the LLM may have hallucinated
     body_text = re.sub(r'https?://\S+', '', body_text)
     body_text = re.sub(r'www\.\S+', '', body_text)
+    body_text = re.sub(r'\b(?:[\w-]+\.)+(?:com|in|org|net|co|io)\b(?:/\S*)?', 'the magicpin app', body_text)
     # Check category taboos
     if category_payload:
         voice = category_payload.get("voice", {})
@@ -345,6 +353,20 @@ def compact_merchant_context(merchant: dict, trg: dict) -> dict:
         res["offers"] = merchant.get("offers")[:3]
     return res
 
+MAX_TICK_COMPOSE = 3
+TICK_BUDGET_SECONDS = 24
+
+def _language_rule(merchant: dict, customer: Optional[dict] = None) -> str:
+    if customer:
+        pref = str((customer.get("identity") or {}).get("language_pref", "")).lower()
+        hindi = "hi" in re.split(r"[^a-z]+", pref) or "hindi" in pref
+    else:
+        hindi = "hi" in ((merchant or {}).get("identity", {}).get("languages") or [])
+    if hindi:
+        return ("LANGUAGE: Write in natural Hindi-English code-mix in Roman script (mostly English, with everyday Hindi "
+                "phrases such as 'aapke', 'maine draft ready kiya hai', 'kya main bhej doon?'). Not pure English, not Devanagari.")
+    return "LANGUAGE: Write in clear, simple English."
+
 @app.post("/v1/tick")
 async def tick(body: TickBody):
     async def process_trigger(trg_id: str):
@@ -366,6 +388,7 @@ async def tick(body: TickBody):
 
         cat_compact = compact_category_context(category, trg)
         merch_compact = compact_merchant_context(merchant, trg)
+        lang_rule = _language_rule(merchant, customer)
 
         prompt = f"""
 === CONTEXT ===
@@ -374,10 +397,13 @@ MERCHANT: {json.dumps(merch_compact)}
 CATEGORY: {json.dumps(cat_compact)}
 CUSTOMER: {json.dumps(customer) if customer else 'N/A (Merchant-Facing)'}
 
+{lang_rule}
+Use only facts present in the context above; never add prices, comparisons or claims that are not there.
+End with one short CTA in your own words; never use the stock line "Reply YES to approve and get this sent right away".
 Compose the ultimate message based on the rules. Ensure it is flawless.
 """
         try:
-            response_text = await call_llm(prompt, TICK_SYSTEM_PROMPT, temperature=0.0, max_tokens=300)
+            response_text = await call_llm(prompt, TICK_SYSTEM_PROMPT, temperature=0.0, max_tokens=700)
             result = json.loads(response_text)
             
             # Send_as logic
@@ -424,10 +450,22 @@ Compose the ultimate message based on the rules. Ensure it is flawless.
         valid_triggers.append((urgency, tid))
 
     valid_triggers.sort(key=lambda x: x[0], reverse=True)
-    candidates = [tid for _, tid in valid_triggers[:1]]
-    tasks = [process_trigger(tid) for tid in candidates]
-    results = await asyncio.gather(*tasks)
-    actions = [r for r in results if r is not None]
+    candidates, seen_merchants = [], set()
+    for _, tid in valid_triggers:
+        mid = contexts.get(("trigger", tid), {}).get("payload", {}).get("merchant_id")
+        if mid in seen_merchants:
+            continue
+        seen_merchants.add(mid)
+        candidates.append(tid)
+        if len(candidates) >= MAX_TICK_COMPOSE:
+            break
+    tasks = [asyncio.create_task(process_trigger(tid)) for tid in candidates]
+    if not tasks:
+        return {"actions": []}
+    done, pending = await asyncio.wait(tasks, timeout=TICK_BUDGET_SECONDS)
+    for t in pending:
+        t.cancel()
+    actions = [t.result() for t in tasks if t in done and not t.cancelled() and t.exception() is None and t.result() is not None]
     return {"actions": actions}
 
 
@@ -557,6 +595,17 @@ merchant_auto_replies = {}
 def _norm(text: str) -> str:
     return re.sub(r"\s+", " ", (text or "").strip().lower())
 
+REPLY_BUDGET_SECONDS = 18
+HINGLISH_WORDS = {"haan", "han", "ji", "hai", "hain", "kar", "karo", "karna", "kaise", "kya", "nahi", "nahin", "achha", "acha",
+                  "theek", "thik", "mujhe", "aap", "aapka", "hum", "bhai", "chahiye", "kab", "kitna", "matlab", "sahi",
+                  "bolo", "batao", "dekho", "abhi", "kal", "bhejo", "karein", "karte", "hoon", "ho"}
+
+def _reply_language_rule(message: str) -> str:
+    words = set(re.findall(r"[a-z]+", (message or "").lower()))
+    if len(words & HINGLISH_WORDS) >= 2 or re.search(r"[\u0900-\u097F]", message or ""):
+        return "REPLY LANGUAGE: The merchant wrote in Hindi/Hinglish. Reply in natural Hinglish in Roman script (e.g. 'Ji bilkul, maine draft ready kar diya hai...')."
+    return "REPLY LANGUAGE: Reply in the same language as the merchant's latest message."
+
 @app.post("/v1/reply")
 async def reply(body: ReplyBody):
     conv_history = conversations.setdefault(body.conversation_id, [])
@@ -596,6 +645,8 @@ async def reply(body: ReplyBody):
         "services": [s.get("name") for s in merchant.get("services", [])]
     } if merchant else None
 
+    prev_bot = [t["content"] for t in conv_history if t.get("role") == "bot"]
+    reply_lang = _reply_language_rule(body.message)
     prompt = f"""
 === MERCHANT INFO ===
 {json.dumps(merchant_info) if merchant_info else "N/A"}
@@ -611,11 +662,19 @@ Analyze the most recent message from {body.from_role}: "{body.message}".
 3. Is it hostile/opt-out? Action is "end". (Note: negations of stopping like "not gonna stop", "don't stop", questions, or sarcasm are NOT opt-outs — action is "send").
 4. Is it an auto-reply? Action is "wait".
 5. Otherwise: Action is "send", provide a concise, helpful 1-2 sentence response.
+{reply_lang}
+Your earlier messages in this conversation (never repeat any of them word for word; move the conversation forward): {json.dumps(prev_bot[-3:])}
 Respond strictly in JSON format.
 """
     try:
-        response_text = await call_llm(prompt, REPLY_SYSTEM_PROMPT, temperature=0.0, max_tokens=150)
+        response_text = await asyncio.wait_for(call_llm(prompt, REPLY_SYSTEM_PROMPT, temperature=0.0, max_tokens=400), timeout=REPLY_BUDGET_SECONDS)
         result = json.loads(response_text)
+        if result.get("action", "send") == "send" and _norm(result.get("body", "")) in {_norm(b) for b in prev_bot}:
+            retry_prompt = prompt + "\nYour draft repeated an earlier message word for word. Write a different message that moves the conversation forward."
+            response_text = await asyncio.wait_for(call_llm(retry_prompt, REPLY_SYSTEM_PROMPT, temperature=0.0, max_tokens=400), timeout=8)
+            result = json.loads(response_text)
+            if result.get("action", "send") == "send" and _norm(result.get("body", "")) in {_norm(b) for b in prev_bot}:
+                return {"action": "wait", "wait_seconds": 1800, "rationale": "Nothing new to add yet; giving the merchant time instead of repeating myself."}
         
         action = result.get("action", "send")
         if action == "end":
@@ -623,7 +682,7 @@ Respond strictly in JSON format.
         elif action == "wait":
             return {"action": "wait", "wait_seconds": result.get("wait_seconds", 14400), "rationale": result.get("rationale", "Auto-reply wait")}
         else:
-            body_out = result.get("body", "Got it.")
+            body_out = _validate_body(result.get("body") or "Got it.", None) or "Got it."
             conv_history.append({"role": "bot", "content": body_out})
             return {
                 "action": "send",
@@ -634,5 +693,5 @@ Respond strictly in JSON format.
             
     except Exception as e:
         print(f"Error in reply composition: {e}")
-        return {"action": "end", "rationale": f"Fallback end due to error: {e}"}
+        return {"action": "wait", "wait_seconds": 900, "rationale": "Temporary composition issue; pausing briefly instead of ending the conversation."}
 
